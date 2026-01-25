@@ -3,108 +3,146 @@ import torch
 import time
 from safetensors.torch import load_file
 
-from src.ch05 import generate
-from src.qwen3 import Qwen3Model, QWEN_CONFIG_06_B, load_weights_into_qwen, Qwen3Tokenizer
 
 
-def load_qwen3_model_and_tokenizer(
-    model_path: str = "models/Qwen3-0.6B"
-):
-    model_file = Path(model_path, "model.safetensors")
-    
-    print("Loading model...")
-    model = Qwen3Model(QWEN_CONFIG_06_B)
-    weights_dict = load_file(model_file)
-    load_weights_into_qwen(model, QWEN_CONFIG_06_B, weights_dict)
-    
-    device = (
-        torch.device("cuda") if torch.cuda.is_available() else
-        torch.device("cpu")
-    )
-    print(f"Using device: {device}")
-    model.to(device)
-    model.eval()  # Set to evaluation mode
-    
-    print("Loading tokenizer...")
-    tokenizer = Qwen3Tokenizer(
-        tokenizer_file_path=Path(model_path, "tokenizer.json"),
-        repo_id=model_path,
-        apply_chat_template=True,
-        add_generation_prompt=True,
-        add_thinking=True
-    )
-    
-    return model, tokenizer
+class KVCache:
+    def __init__(self, n_layers):
+        self.cache = [None] * n_layers
+
+    def get(self, layer_idx):
+        return self.cache[layer_idx]
+
+    def update(self, layer_idx, value):
+        self.cache[layer_idx] = value
+
+    def get_all(self):
+        return self.cache
+
+    def reset(self):
+        for i in range(len(self.cache)):
+            self.cache[i] = None
 
 
-def generate_text(
-    model,
-    tokenizer,
-    device,
-    prompt: str = "Give me a short introduction to large language models.",
-    max_new_tokens: int = 150,
-    top_k: int = 1,
-    temperature: float = 0.0,
-    seed: int = 123
-):
-    """
-    Generate text using the loaded model.
-    
-    Args:
-        model: The loaded Qwen3 model
-        tokenizer: The loaded tokenizer
-        device: The device to run inference on
-        prompt: Input prompt text
-        max_new_tokens: Maximum number of new tokens to generate
-        top_k: Top-k sampling parameter
-        temperature: Temperature for sampling
-        seed: Random seed for reproducibility
-    
-    Returns:
-        str: Generated text
-    """
-    input_token_ids = tokenizer.encode(prompt)
-    print(f"Input prompt: {prompt}")
-    print(f"Input token count: {len(input_token_ids)}")
-    
-    torch.manual_seed(seed)
-    
-    # Use a more reasonable context size - use actual input length + some buffer
-    # Instead of the full 40960, which is too large for CPU
-    actual_context_size = min(len(input_token_ids) + 150, 2048)  # Reasonable size for CPU
-    print(f"Using context size: {actual_context_size} (max: {QWEN_CONFIG_06_B['context_length']})")
-    
-    start = time.time()
-    print("\nStarting generation...")
-    
-    output_token_ids = generate(
-        model=model,
-        idx=torch.tensor(input_token_ids, device=device).unsqueeze(0),
-        max_new_tokens=max_new_tokens,
-        context_size=actual_context_size,
-        top_k=top_k,
-        temperature=temperature
-    )
-    
-    total_time = time.time() - start
-    print(f"Time: {total_time:.2f} sec")
-    print(f"{int(len(output_token_ids[0])/total_time)} tokens/sec")
-    
-    if torch.cuda.is_available():
-        max_mem_bytes = torch.cuda.max_memory_allocated()
-        max_mem_gb = max_mem_bytes / (1024 ** 3)
-        print(f"Max memory allocated: {max_mem_gb:.2f} GB")
-    
-    output_text = tokenizer.decode(output_token_ids.squeeze(0).tolist())
-    
-    print("\n\nOutput text:\n\n", output_text + "...")
-    
-    return output_text
 
+def load_weights_into_qwen(model, param_config, params):
+    def assign(left, right, tensor_name="unknown"):
+        if left.shape != right.shape:
+            raise ValueError(f"Shape mismatch in tensor '{tensor_name}'. Left: {left.shape}, Right: {right.shape}")
 
-if __name__ == "__main__":
-    # Load model and tokenizer
-    model, tokenizer, device = load_qwen3_model_and_tokenizer()
-    
-    # Generate text
-    generate_text(model, tokenizer, device)
+        with torch.no_grad():
+            if isinstance(right, torch.Tensor):
+                left.copy_(right)
+            else:
+                left.copy_(torch.as_tensor(right, dtype=left.dtype, device=left.device))
+
+        return left
+
+    model.tok_emb.weight = assign(model.tok_emb.weight, params["model.embed_tokens.weight"], "model.embed_tokens.weight")
+
+    for l in range(param_config["n_layers"]):
+        block = model.trf_blocks[l]
+        att = block.att
+
+        # Q, K, V projections
+        att.W_query.weight = assign(
+            att.W_query.weight,
+            params[f"model.layers.{l}.self_attn.q_proj.weight"],
+            f"model.layers.{l}.self_attn.q_proj.weight"
+        )
+        att.W_key.weight = assign(
+            att.W_key.weight,
+            params[f"model.layers.{l}.self_attn.k_proj.weight"],
+            f"model.layers.{l}.self_attn.k_proj.weight"
+        )
+        att.W_value.weight = assign(
+            att.W_value.weight,
+            params[f"model.layers.{l}.self_attn.v_proj.weight"],
+            f"model.layers.{l}.self_attn.v_proj.weight"
+        )
+
+        # Output projection
+        att.out_proj.weight = assign(
+            att.out_proj.weight,
+            params[f"model.layers.{l}.self_attn.o_proj.weight"],
+            f"model.layers.{l}.self_attn.o_proj.weight"
+        )
+
+        # QK norms
+        if hasattr(att, "q_norm") and att.q_norm is not None:
+            att.q_norm.scale = assign(
+                att.q_norm.scale,
+                params[f"model.layers.{l}.self_attn.q_norm.weight"],
+                f"model.layers.{l}.self_attn.q_norm.weight"
+            )
+        if hasattr(att, "k_norm") and att.k_norm is not None:
+            att.k_norm.scale = assign(
+                att.k_norm.scale,
+                params[f"model.layers.{l}.self_attn.k_norm.weight"],
+                f"model.layers.{l}.self_attn.k_norm.weight"
+            )
+
+        # Attention layernorm
+        block.norm1.scale = assign(
+            block.norm1.scale,
+            params[f"model.layers.{l}.input_layernorm.weight"],
+            f"model.layers.{l}.input_layernorm.weight"
+        )
+
+        # Feedforward weights
+        if param_config.get("num_experts", 0) > 0:
+            # Load router (gating) weights
+            block.ff.gate.weight = assign(
+                block.ff.gate.weight,
+                params[f"model.layers.{l}.mlp.gate.weight"],
+                f"model.layers.{l}.mlp.gate.weight"
+            )
+            # Load expert weights
+            for e in range(param_config["num_experts"]):
+                prefix = f"model.layers.{l}.mlp.experts.{e}"
+                block.ff.fc1[e].weight = assign(
+                    block.ff.fc1[e].weight,
+                    params[f"{prefix}.gate_proj.weight"],
+                    f"{prefix}.gate_proj.weight"
+                )
+                block.ff.fc2[e].weight = assign(
+                    block.ff.fc2[e].weight,
+                    params[f"{prefix}.up_proj.weight"],
+                    f"{prefix}.up_proj.weight"
+                )
+                block.ff.fc3[e].weight = assign(
+                    block.ff.fc3[e].weight,
+                    params[f"{prefix}.down_proj.weight"],
+                    f"{prefix}.down_proj.weight"
+                )
+
+        else:
+            block.ff.fc1.weight = assign(
+                block.ff.fc1.weight,
+                params[f"model.layers.{l}.mlp.gate_proj.weight"],
+                f"model.layers.{l}.mlp.gate_proj.weight"
+            )
+            block.ff.fc2.weight = assign(
+                block.ff.fc2.weight,
+                params[f"model.layers.{l}.mlp.up_proj.weight"],
+                f"model.layers.{l}.mlp.up_proj.weight"
+            )
+            block.ff.fc3.weight = assign(
+                block.ff.fc3.weight,
+                params[f"model.layers.{l}.mlp.down_proj.weight"],
+                f"model.layers.{l}.mlp.down_proj.weight"
+            )
+
+        block.norm2.scale = assign(
+            block.norm2.scale,
+            params[f"model.layers.{l}.post_attention_layernorm.weight"],
+            f"model.layers.{l}.post_attention_layernorm.weight"
+        )
+
+    # Final normalization and output head
+    model.final_norm.scale = assign(model.final_norm.scale, params["model.norm.weight"], "model.norm.weight")
+
+    if "lm_head.weight" in params:
+        model.out_head.weight = assign(model.out_head.weight, params["lm_head.weight"], "lm_head.weight")
+    else:
+        model.out_head.weight = model.tok_emb.weight
+        print("Model uses weight tying.")

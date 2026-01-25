@@ -17,4 +17,6 @@ dependencies = [
     "onnxslim>=0.1.74",
     "optimum>=2.0.0",
     "datasets>=4.5.0",
+    "accelerate>=1.12.0",
+    "onnxsim>=0.4.36",
 ]
